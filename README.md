@@ -54,4 +54,6 @@ The Docker image bundles the panel with the TrustTunnel endpoint (built from ups
 
 ## License
 
-See [LICENSE](LICENSE) file for details.
+Apache License 2.0 — see [LICENSE](LICENSE).
+
+The panel code and the patches under `patches/` are both Apache 2.0, the same license as upstream [TrustTunnel](https://github.com/TrustTunnel/TrustTunnel). Attributions are in [NOTICE](NOTICE).

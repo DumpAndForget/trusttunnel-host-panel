@@ -1,0 +1,11 @@
+TrustTunnel Host Panel
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes and derives from software developed by the
+TrustTunnel project (https://github.com/TrustTunnel/TrustTunnel), which is
+licensed under the Apache License, Version 2.0
+
+The patches under patches/ are modifications of that upstream source and
+remain under the same license. The Docker build compiles the upstream
+TrustTunnel endpoint from source and bundles it in the resulting image.

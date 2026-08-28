@@ -1,0 +1,9 @@
+# TLS host settings. Reloadable via SIGHUP (only file that is).
+# WARNING: malformed file or unreadable cert path panics endpoint. Validate first.
+
+[[main_hosts]]
+hostname = "@TT_HOSTNAME@"
+cert_chain_path = "certs/tt/fullchain.pem"
+private_key_path = "certs/tt/privkey.pem"
+# Accepted SNIs for this host
+allowed_sni = [@TT_ALLOWED_SNI@]

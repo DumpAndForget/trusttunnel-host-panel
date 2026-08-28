@@ -1,0 +1,8 @@
+.env
+*.pem
+*.key
+.DS_Store
+
+# build output
+/panel/panel
+/dist/

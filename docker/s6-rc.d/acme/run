@@ -1,0 +1,7 @@
+#!/command/with-contenv sh
+# Owns :80 (HTTP-01 challenges) and keeps both certificates current.
+#
+# Separate from `panel serve` so a panel restart never drops the challenge
+# responder mid-validation, and so an ACME failure cannot take the panel down.
+exec 2>&1
+exec /usr/local/bin/panel acme

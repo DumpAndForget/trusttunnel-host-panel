@@ -1,0 +1,132 @@
+diff --git a/lib/src/reverse_proxy.rs b/lib/src/reverse_proxy.rs
+index 291f51c..a80fd5b 100644
+--- a/lib/src/reverse_proxy.rs
++++ b/lib/src/reverse_proxy.rs
+@@ -14,6 +14,7 @@ use std::sync::Arc;
+ 
+ static ORIGINAL_PROTOCOL_HEADER: http::HeaderName =
+     http::HeaderName::from_static("x-original-protocol");
++static FORWARDED_FOR_HEADER: http::HeaderName = http::HeaderName::from_static("x-forwarded-for");
+ const H3_BUFFERED_BODY_LIMIT: usize = 2 * 1024 * 1024;
+ 
+ #[derive(Default)]
+@@ -111,6 +112,11 @@ async fn handle_stream(
+     let (request, respond) = stream.split();
+     log_id!(trace, log_id, "Received request: {:?}", request.request());
+ 
++    // The address the endpoint observed at the TLS layer. The origin server sees
++    // only this process's loopback connection, so without forwarding this it has
++    // no way to tell one client from another.
++    let observed_client = request.client_address().ok();
++
+     let forwarder = Box::new(TcpForwarder::new_for_configured_destination(
+         context.clone(),
+     ));
+@@ -153,6 +159,7 @@ async fn handle_stream(
+         &ORIGINAL_PROTOCOL_HEADER,
+         http::HeaderValue::from_static(protocol.as_str()),
+     );
++    set_forwarded_for(&mut request_headers.headers, observed_client);
+ 
+     let encoded = http1_codec::encode_request(&request_headers);
+     log_id!(
+@@ -437,6 +444,36 @@ async fn write_all(sink: &mut Box<dyn pipe::Sink>, mut data: bytes::Bytes) -> io
+     Ok(())
+ }
+ 
++/// Sets `X-Forwarded-For` to the client address the endpoint observed.
++///
++/// The origin server behind the reverse proxy is reached over a fresh loopback
++/// connection per stream, so every request looks like it came from 127.0.0.1
++/// unless the real address is carried in a header. An origin that rate-limits or
++/// audits per client address cannot do either without this.
++///
++/// Two properties matter more than the feature itself:
++///
++/// * It **overwrites**, never appends. A client-supplied `X-Forwarded-For` must
++///   not survive the hop, or the origin's trust in the header — which is only
++///   reasonable because the endpoint sets it — becomes a spoofing primitive.
++/// * When the address is unknown, the header is **removed** rather than left
++///   alone. Passing a client's own value through in the one case where we cannot
++///   overwrite it would be the same hole, reachable by anything that makes the
++///   address unavailable.
++fn set_forwarded_for(headers: &mut http::HeaderMap, client: Option<std::net::IpAddr>) {
++    let value = client
++        .map(|ip| ip.to_string())
++        .and_then(|s| http::HeaderValue::from_str(&s).ok());
++    match value {
++        Some(v) => {
++            headers.insert(&FORWARDED_FOR_HEADER, v);
++        }
++        None => {
++            headers.remove(&FORWARDED_FOR_HEADER);
++        }
++    }
++}
++
+ fn send_bad_gateway(
+     respond: Box<dyn http_codec::PendingRespond>,
+     version: http::Version,
+@@ -449,3 +486,62 @@ fn send_bad_gateway(
+     let (parts, _) = response.into_parts();
+     respond.send_response(parts, true).map(|_| ())
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
++
++    fn headers_with_spoofed_forwarded_for() -> http::HeaderMap {
++        let mut headers = http::HeaderMap::new();
++        headers.insert(
++            &FORWARDED_FOR_HEADER,
++            http::HeaderValue::from_static("203.0.113.1"),
++        );
++        headers
++    }
++
++    #[test]
++    fn test_set_forwarded_for_uses_the_observed_address() {
++        let mut headers = http::HeaderMap::new();
++        set_forwarded_for(
++            &mut headers,
++            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))),
++        );
++        assert_eq!(headers.get(&FORWARDED_FOR_HEADER).unwrap(), "198.51.100.7");
++    }
++
++    #[test]
++    fn test_set_forwarded_for_supports_ipv6() {
++        let mut headers = http::HeaderMap::new();
++        let ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
++        set_forwarded_for(&mut headers, Some(ip));
++        assert_eq!(headers.get(&FORWARDED_FOR_HEADER).unwrap(), "2001:db8::1");
++    }
++
++    #[test]
++    fn test_set_forwarded_for_overwrites_a_client_supplied_header() {
++        // A client that sends its own X-Forwarded-For must not be able to choose
++        // the address the origin attributes the request to.
++        let mut headers = headers_with_spoofed_forwarded_for();
++        set_forwarded_for(
++            &mut headers,
++            Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7))),
++        );
++        assert_eq!(
++            headers.get_all(&FORWARDED_FOR_HEADER).iter().count(),
++            1,
++            "the spoofed value must be replaced, not appended to"
++        );
++        assert_eq!(headers.get(&FORWARDED_FOR_HEADER).unwrap(), "198.51.100.7");
++    }
++
++    #[test]
++    fn test_set_forwarded_for_strips_the_header_when_the_address_is_unknown() {
++        // Leaving a client-supplied value in place here would reopen the spoofing
++        // hole through whatever made the address unavailable.
++        let mut headers = headers_with_spoofed_forwarded_for();
++        set_forwarded_for(&mut headers, None);
++        assert!(headers.get(&FORWARDED_FOR_HEADER).is_none());
++    }
++}

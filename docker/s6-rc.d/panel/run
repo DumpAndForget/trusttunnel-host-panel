@@ -1,0 +1,4 @@
+#!/command/with-contenv sh
+# Panel independent of endpoint (panel crash must not take VPN down)
+exec 2>&1
+exec /usr/local/bin/panel serve

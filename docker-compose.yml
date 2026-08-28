@@ -1,0 +1,59 @@
+# TrustTunnel Host Panel
+# One ports list; PANEL_TOPOLOGY (dual-ip/shared-ip) decides address assignment.
+# Config validation ensures no collisions within topology.
+
+services:
+  panel:
+    build:
+      context: .
+      args:
+        TT_VERSION: ${TT_VERSION:-1.0.41}
+    image: tt-panel:${TT_VERSION:-1.0.41}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file: .env
+    ports:
+      - "${TT_LISTEN_IP}:${TT_LISTEN_PORT:-443}:8443/tcp"   # endpoint TCP
+      - "${TT_LISTEN_IP}:${TT_LISTEN_PORT:-443}:8443/udp"   # endpoint QUIC
+      - "${PANEL_PUBLISH_IP:-${PANEL_LISTEN_IP}}:${PANEL_PUBLISH_PORT:-${PANEL_LISTEN_PORT:-443}}:8444/tcp"  # panel
+      - "${TT_LISTEN_IP}:80:80/tcp"                         # ACME HTTP-01
+      - "${ACME_PANEL_PUBLISH_IP:-${PANEL_LISTEN_IP}}:${ACME_PANEL_PUBLISH_PORT:-80}:80/tcp"  # ACME (alt)
+    volumes:
+      - tt_config:/trusttunnel_endpoint
+      - tt_certs:/etc/letsencrypt
+    # Drop all caps; add back only NET_BIND_SERVICE (ACME :80) and NET_RAW (ICMP)
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+      - NET_RAW
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "ss -lnt | grep -q ':8443' || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-ttpanel}
+      POSTGRES_USER: ${POSTGRES_USER:-ttpanel}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-ttpanel} -d $${POSTGRES_DB:-ttpanel}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  tt_config:
+  tt_certs:
+  pgdata:

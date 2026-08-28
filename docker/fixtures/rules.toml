@@ -1,0 +1,9 @@
+# Connection rules (evaluated in order; no match = permit). Not reloadable.
+#
+# [[rule]]
+# cidr = "192.168.1.0/24"
+# action = "deny"
+#
+# [[rule]]
+# client_random_prefix = "aabbcc"
+# action = "allow"

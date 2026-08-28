@@ -1,0 +1,82 @@
+# Endpoint settings. Panel regenerates from database on reconcile.
+# listen_address is container-side (fixed); public address mapped by Docker.
+listen_address = "0.0.0.0:8443"
+
+credentials_file = "credentials.toml"
+rules_file = "rules.toml"
+
+ipv6_available = true
+allow_private_network_connections = false
+tls_handshake_timeout_secs = 10
+client_listener_timeout_secs = 600
+connection_establishment_timeout_secs = 30
+tcp_connections_timeout_secs = 604800
+udp_connections_timeout_secs = 300
+
+speedtest_enable = true
+speedtest_path = "/letsgo"
+ping_enable = false
+ping_path = "/ping"
+auth_failure_status_code = 407
+
+[forward_protocol]
+[forward_protocol.direct]
+[listen_protocols]
+[listen_protocols.http1]
+upload_buffer_size = 32768
+[listen_protocols.http2]
+initial_connection_window_size = 8388608
+initial_stream_window_size = 131072
+max_concurrent_streams = 1000
+max_frame_size = 16384
+# The max size of received header frames
+header_table_size = 65536
+
+# The set of QUIC listener codec settings.
+[listen_protocols.quic]
+# The size of UDP payloads that the endpoint is willing to receive. UDP datagrams with
+# payloads larger than this limit are not likely to be processed.
+recv_udp_payload_size = 1350
+# The size of UDP payloads that the endpoint is willing to send
+send_udp_payload_size = 1350
+# The initial value for the maximum amount of data that can be sent on the connection
+initial_max_data = 104857600
+# The initial flow control limit for locally initiated bidirectional streams
+initial_max_stream_data_bidi_local = 1048576
+# The initial flow control limit for peer-initiated bidirectional streams
+initial_max_stream_data_bidi_remote = 1048576
+# The initial flow control limit for unidirectional streams
+initial_max_stream_data_uni = 1048576
+# The initial maximum number of bidirectional streams the endpoint that receives this
+# transport parameter is permitted to initiate
+initial_max_streams_bidi = 4096
+# The initial maximum number of unidirectional streams the endpoint that receives this
+# transport parameter is permitted to initiate
+initial_max_streams_uni = 4096
+# The maximum size of the connection window
+max_connection_window = 25165824
+# The maximum size of the stream window
+max_stream_window = 16777216
+# Disable active connection migration on the address being used during the handshake
+disable_active_migration = true
+# Enable sending or receiving early data
+enable_early_data = true
+# The capacity of the QUIC multiplexer message queue.
+# Decreasing it may cause packet dropping in case the multiplexer cannot keep up the pace.
+# Increasing it may lead to high memory consumption.
+message_queue_capacity = 4096
+
+# The ICMP forwarding settings.
+# Setting up this feature requires superuser rights on some systems.
+# Requires cap_add: [NET_RAW] in docker-compose.yml. Remove this whole section
+# if you do not need ICMP forwarding.
+[icmp]
+# The name of a network interface to bind the outbound ICMP socket to
+interface_name = "@TT_ICMP_INTERFACE@"
+# Timeout of tunneled ICMP requests
+request_timeout_secs = 3
+# The capacity of the ICMP multiplexer received messages queue.
+# Decreasing it may cause packet dropping in case the multiplexer cannot keep up the pace.
+# Increasing it may lead to high memory consumption.
+# Each client has its own queue.
+recv_message_queue_capacity = 256

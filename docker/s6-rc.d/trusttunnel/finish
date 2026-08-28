@@ -1,0 +1,8 @@
+#!/command/with-contenv sh
+# Exit-code triage. Exit 101 (panic) signals restart-loop guards of config errors.
+exit_code="${1:-?}"
+case "${exit_code}" in
+  0)   echo "[trusttunnel] exited cleanly" ;;
+  101) echo "[trusttunnel] PANIC (exit 101) — almost certainly malformed vpn.toml/hosts.toml or an unreadable cert path" ;;
+  *)   echo "[trusttunnel] exited with code ${exit_code}" ;;
+esac

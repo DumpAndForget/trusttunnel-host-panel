@@ -1,0 +1,9 @@
+#!/command/with-contenv sh
+# The endpoint. Restarted by the reconciler via `s6-svc -r /run/service/trusttunnel`
+# for credential/rules changes; cert-only changes go out as SIGHUP instead.
+set -e
+cd /trusttunnel_endpoint
+
+echo "[trusttunnel] starting: vpn.toml hosts.toml (loglvl=${TT_LOG_LEVEL:-info})"
+exec 2>&1
+exec trusttunnel_endpoint vpn.toml hosts.toml -l "${TT_LOG_LEVEL:-info}"

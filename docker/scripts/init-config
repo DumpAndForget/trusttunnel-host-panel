@@ -1,0 +1,213 @@
+#!/bin/sh
+# Bootstrap: render endpoint config + self-signed certs if absent.
+# After panel reconciles, it generates all TOML from database.
+set -eu
+
+# Overridable purely so the script can be exercised outside the image; the
+# container never sets these.
+CONF_DIR="${TT_CONF_DIR:-/trusttunnel_endpoint}"
+FIXTURES="${TT_FIXTURES_DIR:-/usr/local/share/tt-panel/fixtures}"
+CERT_DIR="${CONF_DIR}/certs"
+
+log() { echo "[init-config] $*"; }
+die() { echo "[init-config] FATAL: $*" >&2; exit 1; }
+
+# ---------------------------------------------------------------- environment
+BASE_DOMAIN_NAME="${BASE_DOMAIN_NAME:-example.com}"
+TT_SUBDOMAIN="${TT_SUBDOMAIN:-tt}"
+PANEL_SUBDOMAIN="${PANEL_SUBDOMAIN:-panel}"
+TT_HOSTNAME="${TT_HOSTNAME:-${TT_SUBDOMAIN}.${BASE_DOMAIN_NAME}}"
+PANEL_HOSTNAME="${PANEL_SUBDOMAIN}.${BASE_DOMAIN_NAME}"
+TT_ICMP_INTERFACE="${TT_ICMP_INTERFACE:-eth0}"
+TT_ALLOWED_SNI="${TT_ALLOWED_SNI:-}"
+PANEL_TOPOLOGY="${PANEL_TOPOLOGY:-dual-ip}"
+
+# Must match internal/config and internal/ttconf
+PANEL_ORIGIN_PORT=8445       # panel's loopback origin
+REVERSE_PROXY_PATH_MASK="/__tt_panel_rp"  # matches nothing
+
+case "${PANEL_TOPOLOGY}" in
+  dual-ip|shared-ip) ;;
+  *) die "PANEL_TOPOLOGY '${PANEL_TOPOLOGY}' must be dual-ip or shared-ip" ;;
+esac
+
+# Static tunnel user for bootstrap (before database exists, superseded by panel)
+TT_M1_USER="${TT_M1_USER:-m1user}"
+TT_M1_PASSWORD="${TT_M1_PASSWORD:-}"
+
+[ "${PANEL_SUBDOMAIN}" != "${TT_SUBDOMAIN}" ] \
+  || die "PANEL_SUBDOMAIN and TT_SUBDOMAIN must differ (both are '${TT_SUBDOMAIN}')"
+
+mkdir -p "${CONF_DIR}" "${CERT_DIR}/tt" "${CERT_DIR}/panel"
+
+# Self-signed placeholders (certbot replaces; SIGHUP picks up new certs)
+gen_self_signed() {
+  _dir="$1"; _cn="$2"
+  if [ -s "${_dir}/fullchain.pem" ] && [ -s "${_dir}/privkey.pem" ]; then
+    log "cert present for ${_cn}, leaving alone"
+    return 0
+  fi
+  log "generating self-signed placeholder cert for ${_cn}"
+  openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes \
+    -keyout "${_dir}/privkey.pem" \
+    -out    "${_dir}/fullchain.pem" \
+    -subj   "/CN=${_cn}" \
+    -addext "subjectAltName=DNS:${_cn}" \
+    >/dev/null 2>&1 \
+    || die "openssl failed generating a cert for ${_cn}"
+  chmod 0600 "${_dir}/privkey.pem"
+  chmod 0644 "${_dir}/fullchain.pem"
+}
+
+gen_self_signed "${CERT_DIR}/tt"    "${TT_HOSTNAME}"
+gen_self_signed "${CERT_DIR}/panel" "${PANEL_HOSTNAME}"
+
+# ------------------------------------------------------------------- config
+# TT_ALLOWED_SNI is a comma-separated env value; hosts.toml wants a TOML array
+# of quoted strings. allowed_sni is a field on the host entry, NOT a separate
+# host.
+#
+# Values are escaped for TOML rather than interpolated raw. Hostnames should
+# never contain a quote or backslash, but "should never" is not a guarantee
+# when the value is operator-supplied and lands inside a config file that
+# panics the endpoint if it fails to parse.
+allowed_sni_toml=""
+if [ -n "${TT_ALLOWED_SNI}" ]; then
+  allowed_sni_toml=$(
+    printf '%s' "${TT_ALLOWED_SNI}" \
+      | tr ',' '\n' \
+      | awk '
+          { gsub(/^[ \t]+|[ \t]+$/, "") }
+          length($0) == 0 { next }
+          { gsub(/\\/, "\\\\"); gsub(/"/, "\\\"");
+            printf "%s\"%s\"", sep, $0; sep = ", " }
+          END { printf "\n" }
+        '
+  )
+fi
+
+render() {
+  _src="${FIXTURES}/$1"; _dst="${CONF_DIR}/$1"
+  if [ -e "${_dst}" ] && [ "${TT_FORCE_FIXTURES:-0}" != "1" ]; then
+    log "$1 exists, leaving alone (TT_FORCE_FIXTURES=1 to overwrite)"
+    return 0
+  fi
+  [ -f "${_src}" ] || die "fixture missing: ${_src}"
+  log "rendering $1"
+  sed \
+    -e "s|@TT_HOSTNAME@|${TT_HOSTNAME}|g" \
+    -e "s|@TT_ICMP_INTERFACE@|${TT_ICMP_INTERFACE}|g" \
+    -e "s|@TT_ALLOWED_SNI@|${allowed_sni_toml}|g" \
+    -e "s|@TT_M1_USER@|${TT_M1_USER}|g" \
+    -e "s|@TT_M1_PASSWORD@|${TT_M1_PASSWORD}|g" \
+    "${_src}" > "${_dst}.tmp"
+  mv "${_dst}.tmp" "${_dst}"
+}
+
+# A random password beats a committed default: fixtures are a bring-up
+# convenience, and a predictable credential on a public 443 is not one.
+if [ -z "${TT_M1_PASSWORD}" ]; then
+  if [ -f "${CONF_DIR}/.m1-password" ]; then
+    TT_M1_PASSWORD="$(cat "${CONF_DIR}/.m1-password")"
+  else
+    TT_M1_PASSWORD="$(openssl rand -hex 24)"
+    printf '%s' "${TT_M1_PASSWORD}" > "${CONF_DIR}/.m1-password"
+    chmod 0600 "${CONF_DIR}/.m1-password"
+  fi
+fi
+
+render vpn.toml
+render hosts.toml
+render rules.toml
+render credentials.toml
+
+# shared-ip: the endpoint also fronts the panel. These blocks are appended
+# rather than templated because they are whole TOML tables, and appending a
+# table header simply ends the previous one.
+#
+# Idempotent by grep, not by "did we just render": once the panel is up it
+# regenerates all four files from the database, and this script re-runs on
+# every container start. Without the guard, a restart would append a second
+# [reverse_proxy] table and the endpoint would refuse to parse its own config.
+#
+# Doing this at cold start — rather than leaving it to the panel's first
+# reconcile — is what makes the panel reachable *before* it has talked to the
+# database. Otherwise a deployment whose database is slow or broken has no panel
+# to diagnose it with, which under shared-ip is the whole failure mode worth
+# avoiding.
+append_reverse_proxy() {
+  if ! grep -q '^\[reverse_proxy\]' "${CONF_DIR}/vpn.toml"; then
+    log "appending [reverse_proxy] -> 127.0.0.1:${PANEL_ORIGIN_PORT} (shared-ip)"
+    cat >> "${CONF_DIR}/vpn.toml" <<EOF
+
+# The panel's origin. Reachable on loopback despite
+# allow_private_network_connections=false because the endpoint exempts
+# operator-configured destinations — not client traffic — from that guard
+# (upstream TrustTunnel#138).
+[reverse_proxy]
+server_address = "127.0.0.1:${PANEL_ORIGIN_PORT}"
+path_mask = "${REVERSE_PROXY_PATH_MASK}"
+h3_backward_compatibility = false
+EOF
+  fi
+
+  if ! grep -q '^\[\[reverse_proxy_hosts\]\]' "${CONF_DIR}/hosts.toml"; then
+    log "appending [[reverse_proxy_hosts]] for ${PANEL_HOSTNAME} (shared-ip)"
+    cat >> "${CONF_DIR}/hosts.toml" <<EOF
+
+# The panel, served by the endpoint and forwarded to its loopback origin.
+# Matched by SNI; path_mask plays no part in reaching it.
+[[reverse_proxy_hosts]]
+hostname = "${PANEL_HOSTNAME}"
+cert_chain_path = "certs/panel/fullchain.pem"
+private_key_path = "certs/panel/privkey.pem"
+EOF
+  fi
+}
+
+[ "${PANEL_TOPOLOGY}" != "shared-ip" ] || append_reverse_proxy
+
+chmod 0600 "${CONF_DIR}/credentials.toml"
+
+# ------------------------------------------------------------------ validate
+# The `-c` export path parses BOTH config files and returns before binding any
+# socket, so it doubles as the dry run the binary otherwise lacks. Failing
+# here beats failing inside a supervised restart loop.
+#
+# MUST run with CWD = CONF_DIR. credentials_file / rules_file / cert paths are
+# resolved relative to the process working directory, and upstream's
+# deserialize_file_path asserts the file exists *at parse time* — so an
+# otherwise-valid config fails to load from the wrong directory.
+#
+# Probe with a client that is ACTUALLY in credentials.toml, not a fixed name:
+# after the panel has reconciled once, this file is DB-generated and no longer
+# contains TT_M1_USER, so a container restart re-running this script would fail
+# validation and refuse to boot. Read the first username instead (falling back to
+# the fixture user only when the file has none). The --client_config= form is
+# required because a base64url username can start with '-' (else clap reads it as
+# a flag).
+probe_user=$(grep -m1 '^[[:space:]]*username' "${CONF_DIR}/credentials.toml" 2>/dev/null \
+             | sed -e 's/^[^"]*"//' -e 's/".*$//')
+[ -n "${probe_user}" ] || probe_user="${TT_M1_USER}"
+
+log "validating generated config"
+if ( cd "${CONF_DIR}" && trusttunnel_endpoint vpn.toml hosts.toml \
+       --client_config="${probe_user}" -a "${TT_HOSTNAME}" -f toml ) \
+     >/dev/null 2>"${CONF_DIR}/.validate.err"; then
+  log "config OK"
+else
+  # Upstream echoes the entire source file into its parse errors; keep the log
+  # readable by showing the message and dropping the dump.
+  sed -e 's/original: Some(".*/original: <file contents elided>/' \
+      -e 's/^/[init-config]   /' "${CONF_DIR}/.validate.err" \
+    | cut -c1-400 | head -20 >&2 || true
+  die "generated config failed validation — refusing to start the endpoint"
+fi
+rm -f "${CONF_DIR}/.validate.err"
+
+log "ready:"
+log "  topology        ${PANEL_TOPOLOGY}"
+log "  tt hostname     ${TT_HOSTNAME}"
+log "  panel hostname  ${PANEL_HOSTNAME}"
+log "  probe user      ${probe_user}"
+log "  deep link:      trusttunnel_endpoint vpn.toml hosts.toml --client_config=${probe_user} -a ${TT_HOSTNAME}"
